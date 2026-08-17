@@ -49,7 +49,8 @@ import java.util.UUID
 object FuseMindGatt {
     val SERVICE: UUID            = UUID.fromString("F0000000-0000-1000-8000-00805F9B34FB")
     val CHAR_NOTIFICATION_PUSH   = UUID.fromString("F0000001-0000-1000-8000-00805F9B34FB") // phone -> watch
-    val CHAR_NOTIFICATION_DISMISS= UUID.fromString("F0000002-0000-1000-8000-00805F9B34FB") // watch -> phone
+    @Suppress("unused") // reserved, not registered — dismissal goes via ANCS (ADR-002)
+    val CHAR_NOTIFICATION_DISMISS= UUID.fromString("F0000002-0000-1000-8000-00805F9B34FB") // reserved
     val CHAR_CALL_CONTROL        = UUID.fromString("F0000003-0000-1000-8000-00805F9B34FB") // bidirectional
     val CHAR_MEDIA_COMMAND       = UUID.fromString("F0000004-0000-1000-8000-00805F9B34FB") // watch -> phone
     val CHAR_HEALTH_DATA         = UUID.fromString("F0000005-0000-1000-8000-00805F9B34FB") // watch -> phone
@@ -185,9 +186,10 @@ class FuseMindWatchService(private val context: Context) : WatchSideAdapter {
     // ---- Service + characteristic definitions ------------------------------
 
     /**
-     * Build the FuseMind service with all six characteristics from
+     * Build the FuseMind service with the five active characteristics from
      * docs/ble-protocol.md, with the exact properties the contract lists.
      * Notify characteristics also carry a CCCD so the phone can subscribe.
+     * (Notification Dismiss is reserved-and-unregistered — see below.)
      */
     private fun buildService(): BluetoothGattService {
         val service = BluetoothGattService(
@@ -198,29 +200,18 @@ class FuseMindWatchService(private val context: Context) : WatchSideAdapter {
         // Notification Push — phone -> watch — Write, Notify
         service.addCharacteristic(notifiableWritable(FuseMindGatt.CHAR_NOTIFICATION_PUSH))
 
-        // Notification Dismiss — watch -> phone — Write
-        //   NOTE: the contract lists this watch->phone but property "Write".
-        //   In Phase 2 the watch must NOTIFY dismissals to the phone; revisit
-        //   whether to add NOTIFY here and update docs/ble-protocol.md (see NOTES.md).
-        service.addCharacteristic(
-            BluetoothGattCharacteristic(
-                FuseMindGatt.CHAR_NOTIFICATION_DISMISS,
-                BluetoothGattCharacteristic.PROPERTY_WRITE,
-                BluetoothGattCharacteristic.PERMISSION_WRITE
-            )
-        )
+        // Notification Dismiss (F0000002) is deliberately NOT registered.
+        //   Per ADR-002 the watch dismisses by writing a Perform Notification
+        //   Action to the ANCS Control Point directly, so a dismissal never
+        //   crosses this service. The UUID stays reserved in the contract.
 
         // Call Control — bidirectional — Write, Notify
         service.addCharacteristic(notifiableWritable(FuseMindGatt.CHAR_CALL_CONTROL))
 
-        // Media Command — watch -> phone — Write  (same NOTE as Dismiss above)
-        service.addCharacteristic(
-            BluetoothGattCharacteristic(
-                FuseMindGatt.CHAR_MEDIA_COMMAND,
-                BluetoothGattCharacteristic.PROPERTY_WRITE,
-                BluetoothGattCharacteristic.PERMISSION_WRITE
-            )
-        )
+        // Media Command — watch -> phone — Notify (+ Write for phone-side echo).
+        //   A GATT server cannot write to a central, so the real watch -> phone
+        //   direction must Notify; docs/ble-protocol.md was amended to match.
+        service.addCharacteristic(notifiableWritable(FuseMindGatt.CHAR_MEDIA_COMMAND))
 
         // Health Data — watch -> phone — Read, Notify
         val health = BluetoothGattCharacteristic(
