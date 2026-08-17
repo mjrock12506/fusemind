@@ -52,10 +52,33 @@ with no interference, and MTU negotiated to 517. **This ticket is now purely a
 port job**, not a feasibility question.
 
 Carry these forward from that run:
+- **The consumer MUST run in a foreground service.** The spike is Activity-only
+  (its manifest declares no `<service>`). The moment the watch screen slept, its
+  Activity stopped, the process dropped to cached, and Wear OS doze suspended the
+  BLE callbacks — **ANCS delivery stopped silently, with no disconnect event**.
+  Notifications sent during that window were simply never seen. Meanwhile
+  `FuseMindForegroundService` kept the Phase-1 GATT server alive on the same
+  watch under the same conditions. Model the ANCS consumer on that service, not
+  on the spike's Activity. This is the easiest way to ship a consumer that looks
+  fine on the bench and fails on the wrist.
 - **Dedupe by notification UID** — the spike's retry re-fetched attributes for an
   already-completed UID, which would double-render and double-call `/classify`.
 - `flags` bit `0x10` (NegativeAction) tells you a notification is dismissible —
   feed that into P2-005 rather than assuming every notification can be actioned.
+- **On subscribe, ANCS replays pre-existing notifications** (the PreExisting
+  flag, `0x04`). Measured on this iPhone: **60+ notifications in about one
+  second** at connect time. Buzzing the wrist for each would be unusable —
+  suppress haptics for PreExisting events and render them as backlog, not as
+  new arrivals. Test the burst explicitly; it is the default experience on every
+  reconnect, not an edge case.
+- **The link drops and the consumer must reconnect itself.** A clean
+  `status=0` disconnect was observed ~14s after a live notification, cause
+  undetermined (idle-link teardown by iOS, or radio power management). The spike
+  deliberately does *not* auto-reconnect — it holds one session until you tap
+  Refresh — so do not inherit that behaviour. Reconnect with backoff, and treat
+  a dropped ANCS link the same way Phase 1 treats a dropped custom-service link.
+- **Long bodies already work.** A ~200-character message reassembled correctly
+  from multi-packet Data Source replies, so P2-002's chunking risk is low.
 
 **Acceptance:**
 - [ ] Watch 6 bonds to the iPhone and ANCS service is discovered.
