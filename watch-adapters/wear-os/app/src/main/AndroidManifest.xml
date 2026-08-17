@@ -62,5 +62,25 @@
             android:name=".FuseMindForegroundService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <!--
+          Phase 2: hosts the ANCS consumer (watch = GATT client to the iPhone).
+          Separate service from the one above so the two links own independent
+          lifecycles (ADR-002) — either can drop without taking the other down.
+
+          This MUST be a foreground service: an Activity-only consumer is
+          suspended by doze the moment the screen sleeps, and ANCS delivery then
+          stops silently with no disconnect event.
+        -->
+        <service
+            android:name=".ancs.AncsForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- The wrist UI for iPhone notifications (P2-004) -->
+        <activity
+            android:name=".ancs.NotificationListActivity"
+            android:exported="false"
+            android:label="Notifications" />
     </application>
 </manifest>
