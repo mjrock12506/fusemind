@@ -1,6 +1,7 @@
 # ADR-002: The watch is the ANCS consumer (notifications), not the iPhone app
 
-- **Status:** Accepted — **feasibility CONFIRMED on hardware (see below)**
+- **Status:** Accepted — **feasibility CONFIRMED on the Samsung Watch 6 Classic
+  itself; no open risks (see below)**
 - **Phase:** 2 (Notifications)
 - **Author:** Mridhul (Architect) · drafted with Claude Code
 - **Supersedes nothing; clarifies:** `docs/issues/phase-2-notifications.md` P2-001
@@ -89,6 +90,46 @@ bonded iPhone. Outcome:
 ANCS consumer (reusing the parsing in `spikes/…/Ancs.kt`). The spike itself
 stays as a throwaway reference and is not shipped.
 
+### Confirmed on the Samsung Watch 6 Classic — the last open item ✅
+
+The result above was obtained on an Android *phone*. It has now been repeated on
+the actual target, a **Galaxy Watch 6 Classic (SM-R965U, Wear OS)**, against the
+same bonded iPhone:
+
+```
+Bond state: BONDED (iPhone)
+MTU=517 (status=0)
+onServicesDiscovered status=0; 9 services:
+   • 7905f431-b5ce-4e99-a40f-4b1e122d00d0
+✓ ANCS service FOUND. Subscribing to Notification Source + Data Source…
+CCCD written for NotificationSource status=0
+CCCD written for DataSource status=0
+NOTIFICATION: Added Other uid=62 flags=0x10 count=52
+   app: com.google.Gmail   title: <sender>   message: <body>
+```
+
+**Wear OS behaves identically to the test phone.** The risk that the Watch 6's
+Bluetooth stack would not bond to or consume iPhone ANCS is closed.
+
+Additional findings from this run, which shape the production tickets:
+
+- **MTU negotiated to 517** on the ANCS link, so no chunking concerns there
+  (Data Source replies are still chunked by ANCS itself and must be reassembled).
+- **Both GATT roles ran simultaneously without interference** — the Phase-1
+  FuseMind GATT *server* stayed up and connected to the iPhone while the ANCS
+  GATT *client* was subscribed and receiving. This was the main architectural
+  worry in *Consequences* below; it does not materialise in practice.
+- **`flags=0x10` is the ANCS NegativeAction flag**, i.e. the notification
+  advertises a dismiss action — which is exactly the mechanism P2-005 uses.
+- **Attributes were fetched twice for the same UID** (the spike's bounded retry
+  re-firing after a successful fetch). Harmless in a probe; the production
+  consumer **must dedupe by notification UID** or it will double-render and
+  double-call `/classify`.
+- **The iPhone also exposes `89d3502b-0f36-433a-8ef4-c502ad55f8dc` — the Apple
+  Media Service (AMS).** Phase 6 media control can therefore follow this same
+  watch-as-client pattern rather than routing over the custom service. Worth its
+  own ADR when Phase 6 starts; noted here because the evidence surfaced now.
+
 > Note for the production build: Android delivers exactly one GATT operation at
 > a time. The production consumer MUST serialize GATT ops (MTU, discovery,
 > descriptor writes, Control Point writes) through a queue, completing each on
@@ -132,15 +173,17 @@ stays as a throwaway reference and is not shipped.
   service (iPhone = ANCS GATT server / peripheral; watch = GATT client /
   central). The watch will run two logical roles. *Mitigation:* keep ANCS
   consumption isolated in the watch adapter; the `docs/ble-protocol.md` custom
-  service is unaffected.
+  service is unaffected. **Verified in practice** — both roles ran concurrently
+  on the Watch 6 with no interference (see *Confirmed on the Samsung Watch 6*).
 - Classification moves watch-side for notifications. *Mitigation:* the agent is
   reachable over the network from the watch; local H/M/L heuristic is the
   fallback (consistent with golden rule #4).
 - ~~**Risk the spike fails** (Wear OS may not bond to iPhone ANCS at all).~~
-  **Resolved:** core ANCS consumption by a non-Apple BLE central is confirmed
-  (see *Feasibility result*). One open item remains — confirm the **Watch 6 /
-  Wear OS** bonds and consumes ANCS identically to the test device; carry this
-  into the production-consumer ticket as the first on-watch checkpoint.
+  ~~One open item remains — confirm the **Watch 6 / Wear OS** bonds and consumes
+  ANCS identically to the test device.~~ **Fully resolved:** confirmed first on a
+  test phone, then on the Galaxy Watch 6 Classic itself, receiving live
+  notifications with decoded attributes. **No open feasibility risks remain** —
+  Phase 2 is unblocked to implement.
 
 ## ANCS reference (for implementers)
 

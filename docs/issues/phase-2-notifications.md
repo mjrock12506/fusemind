@@ -44,10 +44,18 @@ and decode the 8-byte tuples (EventID, EventFlags, CategoryID, CategoryCount,
 NotificationUID). Serialize every GATT operation through a single-op queue.
 Own its lifecycle independently of the Phase-1 GATT server.
 
-**First checkpoint — the open risk from ADR-002:** confirm the **Watch 6 itself**
-bonds to the iPhone and receives ANCS events. The spike was proven on a phone;
-Wear OS's Bluetooth stack may differ. **Do this before writing anything else** —
-if it fails, the phase needs a rethink, not more code.
+**First checkpoint — ✅ ALREADY CONFIRMED.** The Watch 6 Classic bonds to the
+iPhone, discovers ANCS, subscribes, and receives live notifications with decoded
+attributes — verified by running the spike APK on the watch itself (see ADR-002,
+*Confirmed on the Samsung Watch 6 Classic*). Both GATT roles ran concurrently
+with no interference, and MTU negotiated to 517. **This ticket is now purely a
+port job**, not a feasibility question.
+
+Carry these forward from that run:
+- **Dedupe by notification UID** — the spike's retry re-fetched attributes for an
+  already-completed UID, which would double-render and double-call `/classify`.
+- `flags` bit `0x10` (NegativeAction) tells you a notification is dismissible —
+  feed that into P2-005 rather than assuming every notification can be actioned.
 
 **Acceptance:**
 - [ ] Watch 6 bonds to the iPhone and ANCS service is discovered.
