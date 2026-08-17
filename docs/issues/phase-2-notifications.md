@@ -49,37 +49,44 @@ more, and never persist bodies beyond what the UI requires.
 
 ---
 
-## P2-000 — ANCS link stability 🚧 BLOCKER
-**Where:** investigation first, then whichever side the cause points to.
-**Why this is first:** the consumer decodes ANCS correctly but **the link dies
-inside a minute**, so in practice it only ever sees the PreExisting backlog and
-then goes silent. Building the production consumer before understanding this
-means building on a transport that does not work.
+## P2-000 — ANCS link stability (investigation: DONE — gate moved into P2-001)
 
-Measured (Watch 6 ↔ bonded iPhone):
+**Status:** no longer a blocker. Two hypotheses were tested on hardware and both
+disproven; the remaining verification cannot be done with the spike, so the
+stability gate moves to P2-001's acceptance. Recorded here so nobody re-runs
+these experiments.
 
-| Session | Lifetime | Disconnect status |
-|---|---|---|
-| A | 43 s | `status=0` (clean/local) |
-| B | 22 s | `status=19` = `GATT_CONN_TERMINATE_PEER_USER` — the **iPhone** hung up |
-| C, Phase-1 GATT server stopped | > 48 s, no drop | — |
+Four sessions measured, Watch 6 ↔ bonded iPhone:
 
-**Do:** determine why iOS terminates the link. Start by settling the leading
-hypothesis — that the watch running *both* GATT roles against the same iPhone
-(Phase-1 server + ANCS client) triggers the teardown. Run the ANCS client alone
-for a sustained period, then with the Phase-1 service running, and compare.
-`status=19` means the peer chose to disconnect, so treat this as iOS policy, not
-a radio fault.
+| Session | Conditions | Lifetime | Disconnect |
+|---|---|---|---|
+| A | Phase-1 server up, iPhone subscribed | 43 s | `status=0` (clean/local) |
+| B | same | 22 s | `status=19` = `GATT_CONN_TERMINATE_PEER_USER` (iPhone hung up) |
+| C | Phase-1 server stopped at ANCS connect | **11+ min, no drop** | — |
+| D | ANCS connected *after* iPhone subscribed | **105 s+, no drop** | — |
 
-**Acceptance:**
-- [ ] Root cause identified and written down, not guessed.
-- [ ] ANCS link holds for **30 minutes** with live notifications arriving
-      throughout, not just the connect-time backlog.
-- [ ] A live notification sent **10+ minutes after connect** is received.
-- [ ] If coexistence is the cause: a decision recorded (sequence the links, share
-      one connection, or change the custom service's role) — likely its own ADR.
-- [ ] Reconnect-with-backoff specified regardless of cause, since the link will
-      drop sometimes no matter what.
+**Hypotheses tested and DISPROVEN — do not re-run:**
+1. ~~Steady-state coexistence of both GATT roles kills ANCS.~~ Disproven by C→D:
+   with the link healthy, the iPhone subscribing to the custom service did not
+   drop it (120 s observed).
+2. ~~Connection order matters (ANCS must connect before the custom service).~~
+   Disproven by D: ANCS connected *while* the iPhone was already subscribed and
+   survived.
+
+**Most likely remaining explanation (unproven):** A and B ran during heavy BLE
+churn — repeated APK reinstalls and app force-stops within minutes. Sessions C
+and D ran after things settled. Treat the early drops as environmental until
+evidence says otherwise.
+
+**Why this cannot be closed with the spike:** the acceptance test is a 30-minute
+soak, and the spike has no foreground service — it dozes and dies at the screen
+timeout, producing a false "drop". The instrument cannot run the experiment.
+Build the production consumer (with foreground service + reconnect) and soak
+*that*. The gate now lives in P2-001's acceptance criteria.
+
+**Carry forward regardless of cause:** the link *will* drop sometimes, and
+`status=19` proves iOS will hang up on its own. Reconnect-with-backoff is
+mandatory, not optional.
 
 ## P2-001 — Wear OS ANCS consumer: bond, subscribe, receive
 **Where:** `watch-adapters/wear-os/app/.../ancs/` (new package).
@@ -90,10 +97,11 @@ and decode the 8-byte tuples (EventID, EventFlags, CategoryID, CategoryCount,
 NotificationUID). Serialize every GATT operation through a single-op queue.
 Own its lifecycle independently of the Phase-1 GATT server.
 
-**Blocked on P2-000.** Parsing is confirmed — the Watch 6 bonds, discovers ANCS,
-subscribes, and decodes app/title/message correctly, with MTU 517 (see ADR-002).
-What is *not* confirmed is that the link stays up long enough to matter; fix
-P2-000 first, because its outcome may change this ticket's design.
+**Unblocked, with the stability gate folded in.** Parsing is confirmed — the
+Watch 6 bonds, discovers ANCS, subscribes, and decodes app/title/message
+correctly, MTU 517 (see ADR-002). Link stability could not be settled with the
+spike (see P2-000), so **this ticket must prove it**: build the consumer as a
+foreground service with reconnect-with-backoff from the start, then soak it.
 
 Carry these forward from that run:
 - **The consumer MUST run in a foreground service.** The spike is Activity-only
@@ -127,9 +135,15 @@ Carry these forward from that run:
 **Acceptance:**
 - [ ] Watch 6 bonds to the iPhone and ANCS service is discovered.
 - [ ] `Added` / `Modified` / `Removed` events decode with correct category + UID.
-- [ ] The connection holds steady — no connect/disconnect loop (the spike's bug).
-- [ ] Running the ANCS client does not disturb the Phase-1 GATT server, and vice
-      versa; both links survive together for 10 minutes.
+- [ ] Runs in a **foreground service** — survives screen-off and doze (this is
+      what the spike gets wrong; see the field findings above).
+- [ ] **Reconnects automatically with backoff** after a drop, including a
+      `status=19` peer-initiated hang-up.
+- [ ] **30-minute soak** (the gate inherited from P2-000): link holds, and a live
+      notification sent **10+ minutes after connect** is received — proving real
+      delivery rather than just the connect-time backlog.
+- [ ] Both links survive together for 30 minutes (the Phase-1 GATT server and the
+      ANCS client), with the iPhone subscribed to the custom service throughout.
 
 ## P2-002 — Fetch attributes (app, title, message)
 **Where:** same package.

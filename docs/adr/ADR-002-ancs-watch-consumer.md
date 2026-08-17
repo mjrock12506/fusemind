@@ -220,7 +220,30 @@ the answer changes the design:
 - `status=19` specifically means the peer chose to disconnect, so this is iOS
   policy rather than a radio failure — worth chasing on that basis.
 
-Tracked as **P2-000** in `docs/issues/phase-2-notifications.md`.
+### Update — both hypotheses disproven on hardware
+
+Tested and **ruled out**:
+
+1. ~~Steady-state coexistence of both GATT roles kills ANCS.~~ With a healthy
+   11-minute ANCS link, having the iPhone subscribe to the custom service did
+   **not** drop it (120 s observed). The *Consequences* worry about reverse BLE
+   roles does **not** materialise in steady state.
+2. ~~Connection order matters.~~ ANCS connected *while* the iPhone was already
+   subscribed and survived 105 s+.
+
+Most likely remaining explanation, **unproven**: sessions A and B ran during
+heavy BLE churn (repeated APK reinstalls and force-stops within minutes), and C
+and D ran after things settled.
+
+The stability question cannot be closed with the spike, which has no foreground
+service and dozes at the screen timeout — the instrument cannot run a 30-minute
+soak. The gate therefore moves into **P2-001's acceptance criteria**: build the
+production consumer with a foreground service and reconnect-with-backoff, then
+soak it. `status=19` proves iOS will hang up on its own, so reconnect logic is
+mandatory regardless of the root cause.
+
+Tracked in `docs/issues/phase-2-notifications.md` (P2-000 records the disproven
+hypotheses; P2-001 carries the soak gate).
 
 ## ANCS reference (for implementers)
 
