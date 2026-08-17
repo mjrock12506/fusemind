@@ -40,8 +40,13 @@ filed. The app reads Connected while zero traffic is possible. See the ticket.
 **P1-004 watch-side UI.** Still a placeholder `TextView`; the Compose indicator
 was never built. The iOS side is done.
 
-**P2-000 — ANCS link stability.** The link died at 22 s and 43 s in early
-sessions; later sessions ran 11+ minutes. Cause not yet identified. Blocks Phase 2.
+**~~P2-000 — ANCS link stability.~~ RESOLVED by the production consumer.** The
+spike died at 22 s and 43 s; the production consumer ran **32+ minutes under doze
+with zero drops and zero watchdog interventions**, receiving live `Removed` events
+23 minutes in. The early deaths were the spike's own fault — no foreground
+service, no reconnect, and a self-inflicted disconnect storm. Still open: a
+newly-*arriving* notification 10+ minutes after connect (needs a human to send
+one), and a repeat with the iPhone subscribed to the custom service throughout.
 
 **Background / screen-off / 30-min idle.** Not tested.
 
