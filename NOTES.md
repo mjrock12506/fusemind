@@ -1,85 +1,90 @@
-# NOTES — Phase 1 BLE scaffolding: what to test on hardware tomorrow
+# NOTES — hardware test status
 
-Phase 1 tickets **P1-001** (Wear OS GATT server) and **P1-002** (iOS
-`BLEWatchAdapter`) are written but **NOT hardware-tested**. BLE behaves
-differently on real devices than emulators (CLAUDE.md golden rule #6), so
-nothing below is "done" until it works on a **real Samsung Watch 6 + iPhone**.
+Updated 2026-08-16, after the first full bench session on real hardware:
+**Galaxy Watch 6 Classic (SM-R965U)** + **iPhone 17 Pro Max (iOS 26)** + Mac.
 
-What landed:
-- `watch-adapters/wear-os/.../FuseMindWatchService.kt` — GATT server, six
-  characteristics, advertising, WakeLock. Plus `AndroidManifest.xml` permissions.
-- `core/fusemind-ios/.../BLEWatchAdapter.swift` — CoreBluetooth central, scan →
-  connect → discover → read Capabilities. Plus `Package.swift` and an
-  `App/Info.plist` with the background-mode + Bluetooth usage keys.
+This file records what is *actually verified on devices* versus what merely
+compiles. Golden rule #6: a feature is not done until it works on real hardware.
 
 ---
 
-## 0. Compile first (before any device)
-- [ ] **iOS:** `cd core/fusemind-ios && swift build` — the sandbox here blocked
-      it, so this has **not** been run. Confirm it compiles. (CoreBluetooth is
-      available on the macOS target.)
-- [ ] **Wear OS:** the Kotlin file has **no Gradle project yet** — `build.gradle`,
-      `settings.gradle`, an `Activity`/foreground `Service` to instantiate
-      `FuseMindWatchService(applicationContext)` and call `startGattServer()`,
-      and the runtime-permission request flow. Stand that up in Android Studio,
-      then build/install via `adb`. The CI `wear-os` job also still needs a real
-      build step.
+## ✅ Verified on hardware
 
-## 1. P1-001 — Watch advertises the service
-- [ ] On app start the watch advertises `F0000000-0000-1000-8000-00805F9B34FB`.
-- [ ] **nRF Connect** (or any generic BLE scanner) sees the watch and lists the
-      FuseMind service with **all six** characteristics and the expected
-      properties (Push: Write+Notify; Dismiss: Write; Call: Write+Notify;
-      Media: Write; Health: Read+Notify; Capabilities: Read).
-- [ ] Reading **Capabilities** in nRF Connect returns the JSON
-      `{"hasMic":true,...,"maxNotifLength":120}`.
-- [ ] Advertising **continues after the watch screen turns off** (WakeLock).
-      Let the screen sleep, then re-scan — still visible.
-- [ ] Grant the runtime BLE permissions (`BLUETOOTH_ADVERTISE`,
-      `BLUETOOTH_CONNECT`) on first run; confirm denial is handled, not crashed.
+**P1-001 — watch advertises.** GATT server opens, advertises
+`F0000000-0000-1000-8000-00805F9B34FB`, foreground service holds it up.
+Clean start, no `Advertising failed: 3`.
 
-## 2. P1-002 — iPhone discovers + connects
-- [ ] iPhone discovers the watch within **10s** of both apps running.
-- [ ] Connection + handshake (Capabilities read) completes in **< 5s**.
-- [ ] `capabilities()` returns the watch's real values after connect (verify the
-      mic/speaker/GPS/HRM flags and `maxNotifLength` decode correctly).
-- [ ] Grant the iOS Bluetooth permission prompt; confirm the usage string shows.
-- [ ] **Background survival:** background the app / lock the phone, confirm the
-      link stays up (relies on `bluetooth-central` + the restore identifier).
-- [ ] Confirm iOS state restoration actually relaunches into the background
-      (kill from multitasking is expected to end it; a background *suspend*
-      should not).
+**P1-002 — iPhone connects.** Discovers, connects, discovers services, and
+subscribes. Capabilities handshake completes.
 
-## 3. Cross-checks while paired
-- [ ] **Capabilities round-trip** matches byte-for-byte between Kotlin
-      `WatchCapabilities.toJson()` and Swift `WatchCapabilities` decode.
-- [ ] **MTU:** watch logs `onMtuChanged` to a value > 23 after connect. (iOS
-      negotiates MTU automatically; we didn't call an explicit API — confirm the
-      negotiated size is large enough for Phase-2 notification bodies, else we
-      must chunk.)
-- [ ] CCCD subscribe works: when the phone subscribes to Health/Notify chars,
-      the watch logs the `subscribe` and adds the central to `subscribers`.
+**Protocol amendment (Media → Notify).** Verified *on the wire*: the CCCD
+subscribe count went **3 → 4** after the change, the phone picking up the newly
+notifiable Media characteristic.
 
-## 4. Known gaps / decisions to confirm (not bugs — design questions)
-- [ ] **Dismiss + Media properties.** The protocol doc lists these as
-      `watch → phone` but property **Write** only. A GATT *server* (the watch)
-      can't "write" to a central — it must **Notify**. I kept the doc's declared
-      properties verbatim (golden rule #2) and left a `notifyCharacteristic`
-      path + TODO. **Decide:** add `Notify` (and a CCCD) to Dismiss/Media and
-      update `docs/ble-protocol.md`, or model these differently. Phase 1 doesn't
-      exercise them, so this isn't blocking — but resolve before Phase 2/3.
-- [ ] **P1-003 (persistence/auto-reconnect)** is only partially stubbed: iOS
-      retains the peripheral and re-issues `connect()` on disconnect (→ `degraded`);
-      the watch keeps advertising. Not yet tested for the out-of-range → back-in-range
-      < 10s target, the 30-min idle hold, or a Bluetooth restart on either device.
-- [ ] **P1-004 (status UI)** not built on either side. The iOS adapter exposes an
-      `onStateChange` hook ready for a SwiftUI view; the watch has no Compose
-      indicator yet.
-- [ ] **Watch selection:** iOS connects to the *first* FuseMind advertiser it
-      sees. Fine for a one-watch bench test; needs identity/pairing logic before
-      real use.
+**ANCS parsing on the Watch 6.** Bonds, discovers ANCS, subscribes to both
+Notification Source and Data Source, decodes app identifier / title / message.
+MTU 517. Long bodies reassemble correctly from multi-packet Data Source replies.
 
-## 5. Definition of Done reminder (from docs/issues/phase-1-ble.md)
-Pair < 5s on a real Samsung Watch 6 Classic + iPhone · survives background,
-screen-off, 30-min idle · auto-reconnect < 10s after out-and-back range · no
-platform-specific code outside the adapter · tag `phase-1-ble`.
+---
+
+## ❌ Not verified / broken
+
+**P1-003 — auto-reconnect: NEVER TESTED.** Out-of-range recovery has not been
+exercised once. A manual Disconnect → Connect is *not* this test. It also cannot
+pass as written while the iOS app requires a button tap — P1-003 says "no user
+action", P1-004 ships a Connect button. **That conflict is unresolved.**
+
+**P1-005 — iOS reports `connected` against a dead GATT server.** New defect,
+filed. The app reads Connected while zero traffic is possible. See the ticket.
+
+**P1-004 watch-side UI.** Still a placeholder `TextView`; the Compose indicator
+was never built. The iOS side is done.
+
+**P2-000 — ANCS link stability.** The link died at 22 s and 43 s in early
+sessions; later sessions ran 11+ minutes. Cause not yet identified. Blocks Phase 2.
+
+**Background / screen-off / 30-min idle.** Not tested.
+
+---
+
+## Gotchas that cost real time this session
+
+- **The APK on the watch was 21 minutes older than the source.** A fix had been
+  written, built, and never installed — so the device was running code that
+  didn't match the repo. Check `adb install` actually ran before debugging.
+- **The iOS app does not auto-connect.** It sits at `disconnected` until you tap
+  Connect; launching it does nothing. Easy to mistake for a BLE failure.
+- **The spike has no foreground service**, so it dies silently when the watch
+  screen sleeps — no disconnect event, just silence. Set
+  `settings put system screen_off_timeout 600000` while bench-testing, and put it
+  back to `15000` after.
+- **`Central connected` fires when the GATT server opens** if an ACL link already
+  exists. It does *not* mean the phone app connected. Count **CCCD subscribes**
+  instead — that's the real signal.
+- **Attribute fetches can duplicate** for one UID (retry re-firing after success).
+
+## 🔒 Never log notification content
+
+The spike logs titles and bodies to logcat. One session captured **one-time
+passcodes, 2FA codes, caller numbers, and bank messages** in plaintext. Do not
+carry this into production — see the hard rule in the Phase 2 spec.
+
+---
+
+## Useful commands
+
+```bash
+adb pair <watch-ip>:<pair-port>          # ports differ; connect port comes from mdns
+adb logcat -s FuseMindWatch:V            # watch GATT server
+adb logcat -s ANCSpike:V                 # ANCS spike
+adb shell dumpsys activity services app.fusemind.wearos   # is the fg service up?
+```
+
+Wear OS builds without a `gradlew` wrapper by using the already-downloaded
+distribution plus Android Studio's bundled JDK:
+
+```bash
+JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
+  ~/.gradle/wrapper/dists/gradle-8.7-bin/*/gradle-8.7/bin/gradle \
+  -p watch-adapters/wear-os assembleDebug
+```
