@@ -9,7 +9,11 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -82,7 +86,76 @@ class AncsConsumer(
     private var retryAttempt = 0
     private var reconnectScheduled = false
 
+    /** True while a disconnect callback we caused ourselves is expected. */
+    private var suppressDisconnect = false
+
+    /** Marks the link stable, so backoff resets only after it has held. */
+    private val stableRunnable = Runnable {
+        if (retryAttempt != 0) Log.i(tag, "link stable; backoff reset")
+        retryAttempt = 0
+    }
+
+    /**
+     * Liveness supervisor. Every [WATCHDOG_INTERVAL_MS], if we are running but
+     * not SUBSCRIBED, force a fresh connection attempt.
+     *
+     * This exists because "silently dead" has been the recurring failure mode of
+     * this whole subsystem: the Activity-only spike doze-suspended with no
+     * disconnect event; the iOS adapter reported connected against a torn-down
+     * server; and a self-initiated teardown was observed leaving the consumer
+     * idle with no reconnect queued. Each had a different root cause and the
+     * same symptom — no notifications, no error.
+     *
+     * Rather than trust every internal path to schedule its own recovery, this
+     * guarantees the invariant from the outside: running implies eventually
+     * subscribed. It is cheap (one check a minute) and it is the difference
+     * between a link that survives a night unattended and one that does not.
+     */
+    private val watchdogRunnable = object : Runnable {
+        override fun run() {
+            if (!running) return
+            if (state != State.SUBSCRIBED) {
+                Log.w(tag, "watchdog: state=$state, not subscribed — forcing reconnect")
+                reconnectScheduled = false
+                teardown()
+                connect()
+            }
+            handler.postDelayed(this, WATCHDOG_INTERVAL_MS)
+        }
+    }
+
     // ---- Lifecycle ---------------------------------------------------------
+
+    /**
+     * Watches the adapter turning off/on.
+     *
+     * Necessary because disabling Bluetooth invalidates the GATT client at the
+     * stack level **without reliably delivering onConnectionStateChange**. Found
+     * on hardware: after a `svc bluetooth disable/enable` cycle the consumer sat
+     * silently dead — process alive, service foregrounded, link gone, and no
+     * reconnect ever attempted. Without this receiver the consumer never
+     * recovers from a Bluetooth restart.
+     */
+    private val adapterStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_OFF -> handler.post {
+                    Log.i(tag, "bluetooth off; dropping link")
+                    state = State.DISCONNECTED
+                    teardown()
+                }
+                BluetoothAdapter.STATE_ON -> handler.post {
+                    if (!running) return@post
+                    Log.i(tag, "bluetooth on; reconnecting")
+                    retryAttempt = 0      // a fresh adapter deserves a fast retry
+                    teardown()
+                    connect()
+                }
+            }
+        }
+    }
+    private var receiverRegistered = false
 
     /** Start consuming. Idempotent — a second call while running is a no-op. */
     fun start() {
@@ -93,7 +166,10 @@ class AncsConsumer(
             }
             running = true
             retryAttempt = 0
+            registerAdapterReceiver()
             connect()
+            handler.removeCallbacks(watchdogRunnable)
+            handler.postDelayed(watchdogRunnable, WATCHDOG_INTERVAL_MS)
         }
     }
 
@@ -101,13 +177,41 @@ class AncsConsumer(
     fun stop() {
         handler.post {
             running = false
+            handler.removeCallbacks(watchdogRunnable)
+            handler.removeCallbacks(stableRunnable)
+            unregisterAdapterReceiver()
             teardown()
             state = State.IDLE
         }
     }
 
+    private fun registerAdapterReceiver() {
+        if (receiverRegistered) return
+        runCatching {
+            ContextCompat.registerReceiver(
+                context,
+                adapterStateReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            receiverRegistered = true
+        }.onFailure { Log.w(tag, "could not register adapter receiver: ${it.javaClass.simpleName}") }
+    }
+
+    private fun unregisterAdapterReceiver() {
+        if (!receiverRegistered) return
+        runCatching { context.unregisterReceiver(adapterStateReceiver) }
+        receiverRegistered = false
+    }
+
     private fun connect() {
         if (!running) return
+        // Guard against a second connect racing the first. Without this a
+        // reconnect timer firing next to a live session produces a storm.
+        if (gatt != null) {
+            Log.d(tag, "connect() ignored; a GATT client already exists")
+            return
+        }
 
         val adapter: BluetoothAdapter? = bluetoothManager?.adapter
         if (adapter == null || !adapter.isEnabled) {
@@ -165,6 +269,11 @@ class AncsConsumer(
     }
 
     private fun teardown() {
+        // Our own disconnect() below fires onConnectionStateChange(DISCONNECTED).
+        // Without this flag that callback schedules yet another reconnect, and
+        // each reconnect's teardown triggers the next — an endless ~1/second
+        // connect/subscribe/drop storm, observed on hardware.
+        if (gatt != null) suppressDisconnect = true
         queue.clear()
         assembler.reset()
         requested.clear()
@@ -214,18 +323,30 @@ class AncsConsumer(
                 BluetoothProfile.STATE_CONNECTED -> {
                     Log.i(tag, "connected (status=$status)")
                     state = State.CONNECTED
-                    retryAttempt = 0
                     assembler.reset()
+                    // Reset backoff only once the link has proven STABLE. Doing
+                    // it on every connect meant a flapping link kept retrying at
+                    // the 1s floor forever instead of backing off.
+                    handler.postDelayed(stableRunnable, STABLE_AFTER_MS)
                     // MTU first: bigger MTU means fewer Data Source fragments.
                     queue.enqueue("requestMtu") { g.requestMtu(PREFERRED_MTU) }
                     queue.enqueue("discoverServices") { g.discoverServices() }
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    handler.removeCallbacks(stableRunnable)
+                    queue.clear()
+                    if (suppressDisconnect) {
+                        // We caused this by tearing down; the reconnect is
+                        // already in flight. Scheduling another here is what
+                        // produced the storm.
+                        suppressDisconnect = false
+                        Log.d(tag, "ignoring self-initiated disconnect")
+                        return
+                    }
                     // status 19 = GATT_CONN_TERMINATE_PEER_USER (iOS hung up),
                     // 8 = link supervision timeout (out of range), 0 = local.
                     Log.i(tag, "disconnected (status=$status)")
                     state = State.DISCONNECTED
-                    queue.clear()
                     scheduleReconnect()
                 }
             }
@@ -456,5 +577,19 @@ class AncsConsumer(
 
         /** Backoff schedule. Fast at first (a transient drop), then patient. */
         val BACKOFF_MS = longArrayOf(1_000, 2_000, 5_000, 10_000, 20_000, 30_000)
+
+        /**
+         * How long a link must hold before backoff resets. Shorter than this and
+         * a flapping link resets to the 1s floor on every cycle and hammers the
+         * iPhone instead of backing away.
+         */
+        const val STABLE_AFTER_MS = 30_000L
+
+        /**
+         * Liveness check interval. Long enough that a normal backoff sequence
+         * completes without interference, short enough that a wedged consumer
+         * recovers within a minute rather than staying dead until someone looks.
+         */
+        const val WATCHDOG_INTERVAL_MS = 60_000L
     }
 }
