@@ -133,17 +133,26 @@ Carry these forward from that run:
   from multi-packet Data Source replies, so P2-002's chunking risk is low.
 
 **Acceptance:**
-- [ ] Watch 6 bonds to the iPhone and ANCS service is discovered.
-- [ ] `Added` / `Modified` / `Removed` events decode with correct category + UID.
-- [ ] Runs in a **foreground service** — survives screen-off and doze (this is
+- [x] Watch 6 bonds to the iPhone and ANCS service is discovered.
+- [x] `Added` / `Modified` / `Removed` events decode with correct category + UID.
+- [x] Runs in a **foreground service** — survives screen-off and doze (this is
       what the spike gets wrong; see the field findings above).
-- [ ] **Reconnects automatically with backoff** after a drop, including a
-      `status=19` peer-initiated hang-up.
-- [ ] **30-minute soak** (the gate inherited from P2-000): link holds, and a live
-      notification sent **10+ minutes after connect** is received — proving real
-      delivery rather than just the connect-time backlog.
+- [x] **Reconnects automatically with backoff** after a drop, including a
+      `status=19` peer-initiated hang-up. Also recovers from a Bluetooth
+      disable/enable cycle, which does *not* reliably deliver a disconnect
+      callback and left the consumer silently dead until fixed.
+- [ ] **30-minute soak** (the gate inherited from P2-000): link holds or recovers
+      throughout, and a live notification sent **10+ minutes after connect** is
+      received — proving real delivery rather than just the connect-time backlog.
+      *Soak run overnight under doze; the live-notification half needs a human to
+      send one, so it stays open.*
 - [ ] Both links survive together for 30 minutes (the Phase-1 GATT server and the
       ANCS client), with the iPhone subscribed to the custom service throughout.
+
+**Verified on hardware (Watch 6 + iPhone 17 Pro Max):** `CONNECTING → CONNECTED →
+MTU 517 → ANCS found → SUBSCRIBED`, then 67 notifications fetched and decoded —
+**67 unique UIDs, 67 total fetches**, a perfect 1:1 where the spike duplicated.
+Zero timeouts, zero parse errors, zero notification content in logs.
 
 ## P2-002 — Fetch attributes (app, title, message)
 **Where:** same package.
