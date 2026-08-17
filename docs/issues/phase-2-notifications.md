@@ -1,58 +1,121 @@
 # Phase 2 — Notifications
 
-**Goal:** every iPhone notification appears on the watch within 2 seconds.
-**Status:** after Phase 1 · **Milestone tag:** `phase-2-notifications`
-**Reference:** `docs/ble-protocol.md` (Notification Push / Dismiss
-characteristics), the agent's `/classify` endpoint.
+**Goal:** every iPhone notification appears on the watch within 2 seconds,
+priority-ranked, and dismissible from the wrist.
+**Status:** current · **Depends on:** Phase 1 · **Milestone tag:** `phase-2-notifications`
+**Reference:** [`ADR-002`](../adr/ADR-002-ancs-watch-consumer.md) (the
+architecture), `docs/spikes/ancs-spike-README.md` + `spikes/ancs-consumer-android/`
+(the proven prototype), the agent's `/classify` endpoint.
 
-ANCS is the hard part. Once the iPhone can read its own notifications, the rest
-is relaying them over the BLE pipe built in Phase 1 and rendering on the watch.
+> **This spec was rewritten.** The original drafted P2-001 as an "ANCS reader on
+> iOS", which cannot exist: iOS gives third-party apps no device-wide
+> notification access, and ANCS makes the iPhone the GATT *server* and the
+> accessory the *client*. ADR-002 replaced it with **the watch as ANCS
+> consumer** — validated on real hardware. Read ADR-002 before starting.
+
+## What changed, and what it means for this phase
+
+The notification path **does not use the custom FuseMind service at all**. The
+watch bonds to the iPhone at the OS level, consumes ANCS directly, classifies
+on-device, renders, and dismisses via the ANCS Control Point. The iPhone app is
+not in this loop and never sees notification text.
+
+Consequences to hold in your head while building:
+
+- The watch runs **two GATT roles simultaneously** — server for the FuseMind
+  custom service (Phase 1), client for ANCS. Keep them in separate components.
+- **Android allows exactly one GATT operation in flight.** The spike failed
+  until every op (MTU, discovery, descriptor write, Control Point write) went
+  through a single-op queue completing on its callback. The production consumer
+  **must** do the same. This is the single biggest implementation trap.
+- ANCS characteristics require a **bonded/encrypted** link, and the user must
+  allow notification sharing on the iPhone. Unbonded reads drop the link.
+- Classification happens **watch-side**: the watch calls the agent's `/classify`
+  directly over its own network, with a local heuristic fallback (golden rule #4).
 
 ---
 
-## P2-001 — ANCS reader on iOS
-**Where:** `core/fusemind-ios/`.
-**Do:** Subscribe to Apple Notification Center Service. Discover the ANCS
-service on the iPhone, subscribe to the Notification Source, and fetch
-attributes (app id, title, message) for each notification UID. Map each into the
-universal `WatchNotification` type.
-**Acceptance:**
-- [ ] New iPhone notifications are detected within ~1s.
-- [ ] App name, title, and body are extracted correctly.
-- [ ] Works for at least 10 different apps.
+## P2-001 — Wear OS ANCS consumer: bond, subscribe, receive
+**Where:** `watch-adapters/wear-os/app/.../ancs/` (new package).
+**Do:** Port the proven spike (`spikes/.../Ancs.kt`, `AncsGattClient.kt`) into the
+production app as a real component: connect to the bonded iPhone, discover ANCS
+`7905F431-B5CE-4E99-A40F-4B1E122D00D0`, subscribe to the Notification Source,
+and decode the 8-byte tuples (EventID, EventFlags, CategoryID, CategoryCount,
+NotificationUID). Serialize every GATT operation through a single-op queue.
+Own its lifecycle independently of the Phase-1 GATT server.
 
-## P2-002 — Classify, then relay over BLE
-**Where:** iOS adapter + agent call.
-**Do:** For each notification, call the agent `/classify` endpoint to set
-`aiPriority` (fall back to local default if the agent is unreachable), then write
-the JSON to the Notification Push characteristic.
-**Acceptance:**
-- [ ] Notification reaches the watch in < 2s end to end.
-- [ ] `aiPriority` is populated (H/M/L).
-- [ ] If the agent is down, delivery still happens (priority defaults).
+**First checkpoint — the open risk from ADR-002:** confirm the **Watch 6 itself**
+bonds to the iPhone and receives ANCS events. The spike was proven on a phone;
+Wear OS's Bluetooth stack may differ. **Do this before writing anything else** —
+if it fails, the phase needs a rethink, not more code.
 
-## P2-003 — Notification list + detail UI on the watch
+**Acceptance:**
+- [ ] Watch 6 bonds to the iPhone and ANCS service is discovered.
+- [ ] `Added` / `Modified` / `Removed` events decode with correct category + UID.
+- [ ] The connection holds steady — no connect/disconnect loop (the spike's bug).
+- [ ] Running the ANCS client does not disturb the Phase-1 GATT server, and vice
+      versa; both links survive together for 10 minutes.
+
+## P2-002 — Fetch attributes (app, title, message)
+**Where:** same package.
+**Do:** For each `Added` event, write a *Get Notification Attributes* command to
+the ANCS Control Point and assemble the reply from the Data Source (replies span
+multiple packets — buffer until complete). Map into the `Notification` shape from
+`docs/ble-protocol.md` (`id` = ANCS UID). Bounded retry per notification.
+**Acceptance:**
+- [ ] App identifier, title, and message are read for each notification.
+- [ ] Multi-packet Data Source replies reassemble correctly.
+- [ ] Works across at least 10 different apps.
+- [ ] A failed/timed-out fetch is retried, then dropped — never wedges the queue.
+
+## P2-003 — Classify on-watch (agent-first, heuristic fallback)
+**Where:** watch, new classifier client.
+**Do:** Call the agent's `/classify` with app/title/body to set `aiPriority`
+(H/M/L). On any failure — offline, timeout, no agent — fall back to a local
+heuristic. Never block rendering on the network: render immediately at the
+fallback priority and upgrade in place if the agent answers.
+**Acceptance:**
+- [ ] `aiPriority` is populated on every notification.
+- [ ] Agent unreachable → notification still renders within the 2s budget.
+- [ ] The agent call never delays render.
+- [ ] Classification is cached per notification; no duplicate calls.
+
+## P2-004 — Notification list + detail UI on the watch
 **Where:** `watch-adapters/wear-os/` (Jetpack Compose).
-**Do:** Implement `onNotificationReceived()` — render a scrollable list (newest
-first), trigger a haptic, and a detail view on tap. Design for a ~1.4" screen
-(2-line titles max). High-priority items get a stronger haptic.
+**Do:** Scrollable list, newest first, with app + title + body; detail view on
+tap; haptic on arrival, stronger for high priority. Design for a ~1.4" screen
+(2-line titles max).
 **Acceptance:**
 - [ ] Notifications render legibly with app + title + body.
 - [ ] Haptic fires on arrival; stronger for high priority.
 - [ ] Tapping shows full detail.
+- [ ] `Removed` events (dismissed on the iPhone) clear the item on the watch.
 
-## P2-004 — Dismiss from watch syncs to iPhone
-**Where:** both sides.
-**Do:** Implement `dismissNotification(id)` — write the UID to the Notification
-Dismiss characteristic; the iOS side performs the ANCS dismiss action.
+## P2-005 — Dismiss from the watch
+**Where:** watch, ANCS Control Point.
+**Do:** Write a *Perform Notification Action* (negative action) for that UID to
+the ANCS Control Point. Note this does **not** cross the FuseMind service —
+characteristic `F0000002` is reserved and unused (see `docs/ble-protocol.md`).
 **Acceptance:**
 - [ ] Dismissing on the watch clears the notification on the iPhone.
-- [ ] No ghost notifications left on either device.
+- [ ] No ghost notifications on either device.
+- [ ] Dismiss survives a reconnect (no stale UIDs actioned).
 
 ---
 
 ## Definition of Done (Phase 2)
-- [ ] 50 notifications across 10 apps deliver accurately in < 2s.
+- [ ] 50 notifications across 10 apps deliver accurately in < 2s, on a real
+      Samsung Watch 6 + iPhone.
 - [ ] Dismissal syncs both ways reliably.
+- [ ] ANCS link and the Phase-1 custom-service link coexist without interference.
 - [ ] Battery impact on the watch < 20% extra per day.
+- [ ] No notification content ever passes through the iOS core (ADR-002).
 - [ ] Tagged `phase-2-notifications`.
+
+## Notes
+- The spike stays a throwaway reference; it is not shipped. Port the parsing,
+  not the Activity.
+- Re-bonding UX matters: if the user unpairs or denies notification sharing, the
+  watch must say so plainly rather than sit silently empty.
+- MTU on the ANCS link is separate from the Phase-1 link's. Data Source replies
+  are chunked by ANCS regardless, so reassembly is required either way.
