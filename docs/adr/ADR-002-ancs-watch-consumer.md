@@ -1,7 +1,7 @@
 # ADR-002: The watch is the ANCS consumer (notifications), not the iPhone app
 
-- **Status:** Accepted — **feasibility CONFIRMED on the Samsung Watch 6 Classic
-  itself; no open risks (see below)**
+- **Status:** Accepted — **ANCS parsing confirmed on the Samsung Watch 6 Classic;
+  link stability is an OPEN RISK that blocks Phase 2 (see below)**
 - **Phase:** 2 (Notifications)
 - **Author:** Mridhul (Architect) · drafted with Claude Code
 - **Supersedes nothing; clarifies:** `docs/issues/phase-2-notifications.md` P2-001
@@ -108,17 +108,23 @@ NOTIFICATION: Added Other uid=62 flags=0x10 count=52
    app: com.google.Gmail   title: <sender>   message: <body>
 ```
 
-**Wear OS behaves identically to the test phone.** The risk that the Watch 6's
-Bluetooth stack would not bond to or consume iPhone ANCS is closed.
+**Wear OS behaves identically to the test phone** for *reading* ANCS. The risk
+that the Watch 6's Bluetooth stack would not bond to or parse iPhone ANCS is
+closed.
+
+> ⚠️ **The transport is NOT confirmed.** An earlier revision of this ADR claimed
+> "no open risks remain". That was wrong — it generalised from a single lucky
+> 43-second window. See *Open risk: link stability* below. Decoding works;
+> staying connected does not. Phase 2 is **blocked** on that, not unblocked.
 
 Additional findings from this run, which shape the production tickets:
 
 - **MTU negotiated to 517** on the ANCS link, so no chunking concerns there
   (Data Source replies are still chunked by ANCS itself and must be reassembled).
-- **Both GATT roles ran simultaneously without interference** — the Phase-1
-  FuseMind GATT *server* stayed up and connected to the iPhone while the ANCS
-  GATT *client* was subscribed and receiving. This was the main architectural
-  worry in *Consequences* below; it does not materialise in practice.
+- ~~**Both GATT roles ran simultaneously without interference.**~~ **RETRACTED —
+  this is now the leading suspect for the instability below.** Both roles were
+  active during every short-lived session; with the Phase-1 GATT server stopped,
+  the ANCS link ran materially longer. See *Open risk: link stability*.
 - **`flags=0x10` is the ANCS NegativeAction flag**, i.e. the notification
   advertises a dismiss action — which is exactly the mechanism P2-005 uses.
 - **Attributes were fetched twice for the same UID** (the spike's bounded retry
@@ -173,17 +179,48 @@ Additional findings from this run, which shape the production tickets:
   service (iPhone = ANCS GATT server / peripheral; watch = GATT client /
   central). The watch will run two logical roles. *Mitigation:* keep ANCS
   consumption isolated in the watch adapter; the `docs/ble-protocol.md` custom
-  service is unaffected. **Verified in practice** — both roles ran concurrently
-  on the Watch 6 with no interference (see *Confirmed on the Samsung Watch 6*).
+  service is unaffected. **This worry has now partly materialised** — see *Open
+  risk: link stability*; running both roles is the leading suspect for iOS
+  tearing down the ANCS link.
 - Classification moves watch-side for notifications. *Mitigation:* the agent is
   reachable over the network from the watch; local H/M/L heuristic is the
   fallback (consistent with golden rule #4).
 - ~~**Risk the spike fails** (Wear OS may not bond to iPhone ANCS at all).~~
-  ~~One open item remains — confirm the **Watch 6 / Wear OS** bonds and consumes
-  ANCS identically to the test device.~~ **Fully resolved:** confirmed first on a
-  test phone, then on the Galaxy Watch 6 Classic itself, receiving live
-  notifications with decoded attributes. **No open feasibility risks remain** —
-  Phase 2 is unblocked to implement.
+  **Resolved for parsing:** the Watch 6 bonds, discovers ANCS, subscribes, and
+  decodes notifications correctly. **Not resolved for transport** — see below.
+
+## Open risk: link stability (BLOCKS Phase 2)
+
+The ANCS link does not stay up. Measured on the Watch 6 against the bonded
+iPhone:
+
+| Session | Subscribed | Dropped | Lifetime | Disconnect status |
+|---|---|---|---|---|
+| A | 22:53:38 | 22:54:21 | **43 s** | `status=0` (clean/local) |
+| B | 22:59:16 | 22:59:38 | **22 s** | `status=19` = `GATT_CONN_TERMINATE_PEER_USER` — the **iPhone** terminated |
+| C (Phase-1 GATT server stopped) | 23:00:50 | — | **> 48 s, no drop** | — |
+
+Session A happened to receive one live notification 29 s in, which is what led
+to the premature "confirmed" claim. In practice a consumer that dies inside a
+minute sees only the **PreExisting replay backlog** and then goes silent — which
+is exactly the user-visible symptom: "notifications never actually arrive."
+
+**Leading hypothesis:** the watch running *both* GATT roles against the same
+iPhone (Phase-1 FuseMind GATT server + ANCS GATT client) causes iOS to tear the
+link down. Session C, with the Phase-1 server stopped, is the first that has
+outlived the others — suggestive, not yet conclusive on that margin.
+
+**This must be understood before the production consumer is written**, because
+the answer changes the design:
+- *If coexistence is the cause*, the two links must be sequenced, or share one
+  connection, or the custom service must be reconsidered for notification-era
+  use — a real architectural decision, possibly its own ADR.
+- *If it is idle-timeout or power management*, the consumer needs reconnect with
+  backoff and the design is otherwise unchanged.
+- `status=19` specifically means the peer chose to disconnect, so this is iOS
+  policy rather than a radio failure — worth chasing on that basis.
+
+Tracked as **P2-000** in `docs/issues/phase-2-notifications.md`.
 
 ## ANCS reference (for implementers)
 

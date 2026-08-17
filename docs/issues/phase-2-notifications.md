@@ -33,7 +33,53 @@ Consequences to hold in your head while building:
 - Classification happens **watch-side**: the watch calls the agent's `/classify`
   directly over its own network, with a local heuristic fallback (golden rule #4).
 
+### 🔒 Hard rule: never log notification content
+
+The spike logs every title and message to logcat. Reviewing one session's output
+showed it had captured **Amazon one-time passcodes, 2FA codes, caller phone
+numbers, and bank messages** in plaintext — readable by anything with adb access.
+
+Notification content is the most sensitive data FuseMind will ever handle. The
+production consumer must **never** log titles or bodies, at any log level, in any
+build. Log the notification UID, category, and app identifier only. Treat a
+notification body the same way the project treats an API key (golden rule #5):
+it does not go in logs, crash reports, or analytics. This also applies to
+anything the watch sends to the agent — send what classification needs and no
+more, and never persist bodies beyond what the UI requires.
+
 ---
+
+## P2-000 — ANCS link stability 🚧 BLOCKER
+**Where:** investigation first, then whichever side the cause points to.
+**Why this is first:** the consumer decodes ANCS correctly but **the link dies
+inside a minute**, so in practice it only ever sees the PreExisting backlog and
+then goes silent. Building the production consumer before understanding this
+means building on a transport that does not work.
+
+Measured (Watch 6 ↔ bonded iPhone):
+
+| Session | Lifetime | Disconnect status |
+|---|---|---|
+| A | 43 s | `status=0` (clean/local) |
+| B | 22 s | `status=19` = `GATT_CONN_TERMINATE_PEER_USER` — the **iPhone** hung up |
+| C, Phase-1 GATT server stopped | > 48 s, no drop | — |
+
+**Do:** determine why iOS terminates the link. Start by settling the leading
+hypothesis — that the watch running *both* GATT roles against the same iPhone
+(Phase-1 server + ANCS client) triggers the teardown. Run the ANCS client alone
+for a sustained period, then with the Phase-1 service running, and compare.
+`status=19` means the peer chose to disconnect, so treat this as iOS policy, not
+a radio fault.
+
+**Acceptance:**
+- [ ] Root cause identified and written down, not guessed.
+- [ ] ANCS link holds for **30 minutes** with live notifications arriving
+      throughout, not just the connect-time backlog.
+- [ ] A live notification sent **10+ minutes after connect** is received.
+- [ ] If coexistence is the cause: a decision recorded (sequence the links, share
+      one connection, or change the custom service's role) — likely its own ADR.
+- [ ] Reconnect-with-backoff specified regardless of cause, since the link will
+      drop sometimes no matter what.
 
 ## P2-001 — Wear OS ANCS consumer: bond, subscribe, receive
 **Where:** `watch-adapters/wear-os/app/.../ancs/` (new package).
@@ -44,12 +90,10 @@ and decode the 8-byte tuples (EventID, EventFlags, CategoryID, CategoryCount,
 NotificationUID). Serialize every GATT operation through a single-op queue.
 Own its lifecycle independently of the Phase-1 GATT server.
 
-**First checkpoint — ✅ ALREADY CONFIRMED.** The Watch 6 Classic bonds to the
-iPhone, discovers ANCS, subscribes, and receives live notifications with decoded
-attributes — verified by running the spike APK on the watch itself (see ADR-002,
-*Confirmed on the Samsung Watch 6 Classic*). Both GATT roles ran concurrently
-with no interference, and MTU negotiated to 517. **This ticket is now purely a
-port job**, not a feasibility question.
+**Blocked on P2-000.** Parsing is confirmed — the Watch 6 bonds, discovers ANCS,
+subscribes, and decodes app/title/message correctly, with MTU 517 (see ADR-002).
+What is *not* confirmed is that the link stays up long enough to matter; fix
+P2-000 first, because its outcome may change this ticket's design.
 
 Carry these forward from that run:
 - **The consumer MUST run in a foreground service.** The spike is Activity-only
@@ -135,6 +179,9 @@ characteristic `F0000002` is reserved and unused (see `docs/ble-protocol.md`).
 ---
 
 ## Definition of Done (Phase 2)
+- [ ] P2-000 closed: the ANCS link holds for 30 minutes with live notifications
+      arriving throughout — not just the connect-time backlog.
+- [ ] No notification title or body appears in any log, at any level.
 - [ ] 50 notifications across 10 apps deliver accurately in < 2s, on a real
       Samsung Watch 6 + iPhone.
 - [ ] Dismissal syncs both ways reliably.
