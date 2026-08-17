@@ -60,6 +60,16 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER
             textSize = 16f
             setPadding(24, 24, 24, 24)
+            // Phase 2: tap through to the iPhone notification list.
+            isClickable = true
+            setOnClickListener {
+                startActivity(
+                    android.content.Intent(
+                        this@MainActivity,
+                        app.fusemind.wearos.ancs.NotificationListActivity::class.java
+                    )
+                )
+            }
         }
         setContentView(status)
     }
@@ -74,8 +84,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startServing() {
+        // Phase 1: GATT server + advertising (watch = server).
         FuseMindForegroundService.start(this)
-        status.text = "FuseMind active\nAdvertising to your phone"
+        // Phase 2: ANCS consumer (watch = client to the iPhone). Independent
+        // lifecycle per ADR-002 — either link can drop without the other.
+        app.fusemind.wearos.ancs.AncsForegroundService.start(this)
+        status.text = "FuseMind active\nAdvertising to your phone\n\nTap for notifications"
     }
 
     private fun showDenied() {

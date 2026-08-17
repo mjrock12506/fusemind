@@ -34,7 +34,9 @@ import os
 enum FuseMindGATT {
     static let service             = CBUUID(string: "F0000000-0000-1000-8000-00805F9B34FB")
     static let notificationPush     = CBUUID(string: "F0000001-0000-1000-8000-00805F9B34FB") // phone -> watch
-    static let notificationDismiss  = CBUUID(string: "F0000002-0000-1000-8000-00805F9B34FB") // watch -> phone
+    // Reserved, not registered by the watch: dismissal goes via the ANCS
+    // Control Point on the watch itself (ADR-002), never across this service.
+    static let notificationDismiss  = CBUUID(string: "F0000002-0000-1000-8000-00805F9B34FB") // reserved
     static let callControl          = CBUUID(string: "F0000003-0000-1000-8000-00805F9B34FB") // bidirectional
     static let mediaCommand         = CBUUID(string: "F0000004-0000-1000-8000-00805F9B34FB") // watch -> phone
     static let healthData           = CBUUID(string: "F0000005-0000-1000-8000-00805F9B34FB") // watch -> phone

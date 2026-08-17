@@ -58,6 +58,47 @@ Degraded / Disconnected, driven by the connection state.
 - [ ] Both devices show the current state live.
 - [ ] State updates within ~1s of an actual change.
 
+## P1-005 — DEFECT: iOS reports `connected` against a dead GATT server
+**Where:** `core/fusemind-ios/Sources/FuseMindCore/BLEWatchAdapter.swift`.
+**Found:** on hardware, 2026-08-16.
+
+**Symptom:** the iPhone app displays **Connected** while no traffic is possible.
+The watch's GATT server logged **zero** CCCD subscribes for the whole period the
+app claimed to be connected. Recovering required a manual Disconnect → Connect;
+the app never noticed on its own.
+
+**Cause:** the watch app was restarted, destroying and rebuilding its GATT
+server — but the **ACL link between the devices stayed up**, because the ANCS
+connection runs over it in the opposite direction. iOS therefore never delivered
+`didDisconnectPeripheral`. `BLEWatchAdapter` kept a `CBPeripheral` it believed
+was connected, holding **stale cached characteristic handles** for services that
+no longer existed. This is not hypothetical to Phase 2 — with ANCS in the
+picture the ACL is *routinely* held up by something other than our service, so
+this will be the normal case, not an edge case.
+
+**Why it matters beyond cosmetics:**
+- Defeats **P1-003** entirely: auto-reconnect cannot fire for a drop that is
+  never detected.
+- Violates **P1-004**: the state is not merely late, it is wrong indefinitely.
+- Actively misleads during debugging — it cost real time this session, with the
+  UI reading Connected while nothing worked.
+
+**Do:**
+- Treat `connected` as *services discovered **and** subscribed*, not merely
+  `CBPeripheral.state == .connected`.
+- Re-run service/characteristic discovery on resume; never trust cached
+  `CBCharacteristic` handles across a peer restart.
+- Detect the dead-server case actively — e.g. a periodic lightweight read of
+  Capabilities, treating failure as a disconnect and driving `degraded`.
+- Surface `degraded` rather than `connected` whenever the last successful
+  exchange is older than a threshold.
+
+**Acceptance:**
+- [ ] Restarting the watch app moves iOS to `degraded` within ~1s, with no user action.
+- [ ] Recovery is automatic — no manual Disconnect → Connect.
+- [ ] Stale characteristic handles are never reused after a peer restart.
+- [ ] Holds while the ACL is kept alive by an unrelated link (i.e. with ANCS running).
+
 ---
 
 ## Definition of Done (Phase 1)
